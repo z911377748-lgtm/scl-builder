@@ -1,0 +1,93 @@
+name: SCL Dylib Auto Build
+
+# ── 为什么用 macos-13（Intel）而不是 macos-latest ──────────────────
+# GitHub 官方通知：
+#   "由于容量限制，面向 macOS arm64 运行器的任务可能会遇到更长的排队时间。"
+# macos-latest / macos-14 / macos-15 都是 arm64，抢不到机器。
+# macos-13 是 Intel(x86_64) runner，容量充足，且 worker.py 用
+# -arch arm64 / -target arm64-apple-ios13.0 显式指定目标架构，
+# 交叉编译出来的就是 arm64 dylib，功能完全一致。
+# ──────────────────────────────────────────────────────────────────
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: '任务ID（可留空）'
+        required: false
+        default: ''
+      base_url:
+        description: '临时覆盖站点地址（可留空）'
+        required: false
+        default: ''
+      worker_token:
+        description: '临时覆盖 Worker Token（可留空）'
+        required: false
+        default: ''
+
+concurrency:
+  group: scl-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-13
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 环境信息
+        run: |
+          echo "runner : $RUNNER_OS / $RUNNER_ARCH"
+          sw_vers
+          xcodebuild -version || true
+          echo "--- iOS SDK ---"
+          xcrun --sdk iphoneos --show-sdk-path || true
+
+      - name: 检查配置
+        env:
+          SCL_BASE_URL: ${{ github.event.inputs.base_url || secrets.SCL_BASE_URL }}
+          SCL_WORKER_TOKEN: ${{ github.event.inputs.worker_token || secrets.SCL_WORKER_TOKEN }}
+        run: |
+          set -e
+          echo "--- 工作目录 ---"
+          ls -la
+          echo "--- 关键文件 ---"
+          test -f worker.py || { echo "::error::仓库根目录缺少 worker.py"; exit 1; }
+          test -d sdk_src || { echo "::error::仓库根目录缺少 sdk_src 目录"; exit 1; }
+          M=sdk_src/SCLAlertView/BackendControl/SCLDylibEntry.m
+          test -f "$M" || { echo "::error::缺少 SCLDylibEntry.m"; exit 1; }
+          echo "SCLDylibEntry.m 大小: $(wc -c < $M) 字节"
+          echo "--- 补丁引擎自检 ---"
+          grep -q 'SCL_SITES\[' "$M" \
+            && echo "补丁表: 存在" \
+            || { echo "::error::SCLDylibEntry.m 里没有补丁表，源码不是带补丁的版本"; exit 1; }
+          echo "--- 密钥 ---"
+          if [ -z "$SCL_BASE_URL" ]; then
+            echo "::error::SCL_BASE_URL 为空。Settings > Secrets and variables > Actions 新建 Secret"
+            exit 1
+          fi
+          if [ -z "$SCL_WORKER_TOKEN" ]; then
+            echo "::error::SCL_WORKER_TOKEN 为空。先到 PHP 后台生成 Token，再建同名 Secret"
+            exit 1
+          fi
+          echo "base_url = $SCL_BASE_URL"
+          echo "token_length = ${#SCL_WORKER_TOKEN}"
+
+      - name: 运行构建 worker
+        env:
+          SCL_BASE_URL: ${{ github.event.inputs.base_url || secrets.SCL_BASE_URL }}
+          SCL_WORKER_TOKEN: ${{ github.event.inputs.worker_token || secrets.SCL_WORKER_TOKEN }}
+          SCL_JOB_ID: ${{ github.event.inputs.job_id }}
+          SCL_ONCE: '1'
+        run: python3 worker.py
+
+      - name: 结果汇总
+        if: always()
+        run: |
+          echo "运行结束，状态: ${{ job.status }}"
+          echo "如果 failed，把「运行构建 worker」这一步的完整输出发出来"
